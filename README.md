@@ -60,4 +60,4 @@ Available for focused, engineering-first formal verification engagements coverin
 - **Differential PR Reviews:** Rapid invariant regression checks on high-risk production diffs (new yield strategies, fee math changes, storage layout upgrades) prior to mainnet deployment.
 - **ZK Circuit Soundness Reviews:** Formal witness-uniqueness, BN254/Goldilocks field-aliasing, and post-`--O1` comparator domain verification for Circom / R1CS circuits via [`unsat-labs/unsat-zk`](https://github.com/unsat-labs/unsat-zk).
 
-Open a GitHub issue or reach out via the contact links listed on the repository owner's GitHub profile with target repository, commit hash, and timeline.
+Email **[unsat.labs@proton.me](mailto:unsat.labs@proton.me)** or open a [GitHub issue](https://github.com/unsat-labs/evm-formal-verification-portfolio/issues) with the target repository, commit hash, and timeline.
