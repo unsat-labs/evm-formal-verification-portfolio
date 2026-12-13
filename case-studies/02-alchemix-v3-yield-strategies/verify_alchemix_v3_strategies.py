@@ -160,10 +160,11 @@ def prove_z3_async_lst_exit_and_slippage() -> ProofResult:
     min_out, r_o = Int("min_out"), Int("r_o")
     s.add(max_in * denom == min_out * BPS + r_o, r_o >= 0, r_o < BPS)
 
-    face, live_payout = Int("face"), Int("live_payout")
+    face, live_payout, marked = Int("face"), Int("live_payout"), Int("marked")
     s.add(face >= 0, live_payout >= 0)
-    marked = If(live_payout > face, face, live_payout)
+    s.add(marked == If(live_payout > face, face, live_payout))
 
+    s.push()
     s.add(Or(min_out < shortfall, marked > face, marked > live_payout))
     res = s.check()
     return ProofResult(

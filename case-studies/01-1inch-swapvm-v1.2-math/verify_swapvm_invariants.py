@@ -21,6 +21,7 @@ from z3 import (
     And,
     BitVec,
     BitVecVal,
+    Extract,
     If,
     Int,
     LShR,
@@ -197,12 +198,15 @@ def prove_s1_3_protocol_fee_surplus_conservation() -> ProofResult:
     s.add(total_max >= 0, total_max <= UINT128_MAX, surplus >= 0, surplus <= UINT128_MAX)
     s.add(w1 >= 0, w2 >= 0, w3 >= 0, w1 + w2 + w3 <= BPS)
 
-    pot = total_max + surplus
-    p1 = _div_down(pot * w1, BPS)
-    p2 = _div_down(pot * w2, BPS)
-    p3 = _div_down(pot * w3, BPS)
-    remainder = pot - p1 - p2 - p3
+    pot, p1, p2, p3, remainder = Int("pot"), Int("p1"), Int("p2"), Int("p3"), Int("remainder")
+    r1, r2, r3 = Int("r1"), Int("r2"), Int("r3")
+    s.add(pot == total_max + surplus)
+    s.add(p1 >= 0, r1 >= 0, r1 < BPS, pot * w1 == p1 * BPS + r1)
+    s.add(p2 >= 0, r2 >= 0, r2 < BPS, pot * w2 == p2 * BPS + r2)
+    s.add(p3 >= 0, r3 >= 0, r3 < BPS, pot * w3 == p3 * BPS + r3)
+    s.add(remainder == pot - p1 - p2 - p3)
 
+    s.push()
     s.add(Or(p1 + p2 + p3 > pot, remainder < 0, p1 + p2 + p3 + remainder != pot))
     res = s.check()
     return ProofResult(
@@ -245,9 +249,11 @@ def prove_s2_1_native_order_cancel_conservation() -> ProofResult:
     bal, max_rew = Int("bal"), Int("max_rew")
     s.add(bal >= 1, bal <= UINT128_MAX, max_rew >= 0, max_rew <= UINT128_MAX)
 
-    reward = If(max_rew > 0, If(max_rew < bal, max_rew, bal), 0)
-    maker_refund = bal - reward
+    reward, maker_refund = Int("reward"), Int("maker_refund")
+    s.add(reward == If(max_rew > 0, If(max_rew < bal, max_rew, bal), 0))
+    s.add(maker_refund == bal - reward)
 
+    s.push()
     s.add(Or(reward < 0, maker_refund < 0, reward > max_rew, reward + maker_refund != bal))
     res = s.check()
     return ProofResult(
@@ -279,36 +285,52 @@ def prove_s2_2_native_order_reentrancy_no_double_claim() -> ProofResult:
     s.add(escrow_eth_0 == 0, maker_eth_0 == 0, resolver_eth_0 == 0)
     s.add(max_rew_1 >= 1, max_rew_1 <= UINT128_MAX, max_rew_2 >= 1, max_rew_2 <= UINT128_MAX)
 
+    # Explicit symbolic state variables across outer Check-Effect-Interaction & nested callback
+    outer_unwrap, cb_donation = Int("outer_unwrap"), Int("cb_donation")
+    weth_1, escrow_eth_1 = Int("weth_1"), Int("escrow_eth_1")
+    rew_1, rem_1, escrow_eth_2, resolver_eth_2 = (
+        Int("rew_1"), Int("rem_1"), Int("escrow_eth_2"), Int("resolver_eth_2")
+    )
+    nested_bal, weth_2, escrow_eth_3 = Int("nested_bal"), Int("weth_2"), Int("escrow_eth_3")
+    rew_2, rem_2, escrow_eth_4, resolver_eth_4, maker_eth_4 = (
+        Int("rew_2"), Int("rem_2"), Int("escrow_eth_4"), Int("resolver_eth_4"), Int("maker_eth_4")
+    )
+    escrow_eth_final, maker_eth_final, resolver_eth_final = (
+        Int("escrow_eth_final"), Int("maker_eth_final"), Int("resolver_eth_final")
+    )
+
     # Outer Frame Check + Effect: balance = _WETH.safeBalanceOf(this); require(balance > 0); _WETH.safeWithdraw(balance)
-    outer_bal = weth_0
-    weth_1 = weth_0 - outer_bal
-    escrow_eth_1 = escrow_eth_0 + outer_bal
+    # Explicit assumption guard: no fresh external WETH is donated into the escrow during the callback.
+    s.add(outer_unwrap == weth_0)
+    s.add(cb_donation == 0)
+    s.add(weth_1 == weth_0 - outer_unwrap + cb_donation)
+    s.add(escrow_eth_1 == escrow_eth_0 + outer_unwrap)
 
     # Outer Frame Interaction 1: resolver reward transfer triggers malicious resolver receive() callback
-    rew_1 = If(max_rew_1 < outer_bal, max_rew_1, outer_bal)
-    rem_1 = outer_bal - rew_1
-    escrow_eth_2 = escrow_eth_1 - rew_1
-    resolver_eth_2 = resolver_eth_0 + rew_1
+    s.add(rew_1 == If(max_rew_1 < outer_unwrap, max_rew_1, outer_unwrap))
+    s.add(rem_1 == outer_unwrap - rew_1)
+    s.add(escrow_eth_2 == escrow_eth_1 - rew_1)
+    s.add(resolver_eth_2 == resolver_eth_0 + rew_1)
 
-    # Nested Frame (attempted inside resolver callback without fresh external WETH donation):
-    # checks `require(weth_1 > 0, CancelForZeroBalance())`
+    # Nested Frame (attempted inside resolver callback): checks `require(weth_1 > 0, CancelForZeroBalance())`
     nested_guard_passes = weth_1 > 0
-    nested_bal = If(nested_guard_passes, weth_1, 0)
-    weth_2 = weth_1 - nested_bal
-    escrow_eth_3 = escrow_eth_2 + nested_bal
-    rew_2 = If(nested_guard_passes, If(max_rew_2 < nested_bal, max_rew_2, nested_bal), 0)
-    rem_2 = nested_bal - rew_2
-    escrow_eth_4 = escrow_eth_3 - rew_2 - rem_2
-    resolver_eth_4 = resolver_eth_2 + rew_2
-    maker_eth_4 = maker_eth_0 + rem_2
+    s.add(nested_bal == If(nested_guard_passes, weth_1, 0))
+    s.add(weth_2 == weth_1 - nested_bal)
+    s.add(escrow_eth_3 == escrow_eth_2 + nested_bal)
+    s.add(rew_2 == If(nested_guard_passes, If(max_rew_2 < nested_bal, max_rew_2, nested_bal), 0))
+    s.add(rem_2 == nested_bal - rew_2)
+    s.add(escrow_eth_4 == escrow_eth_3 - rew_2 - rem_2)
+    s.add(resolver_eth_4 == resolver_eth_2 + rew_2)
+    s.add(maker_eth_4 == maker_eth_0 + rem_2)
 
     # Outer Frame Interaction 2: maker receives rem_1
-    escrow_eth_final = escrow_eth_4 - rem_1
-    maker_eth_final = maker_eth_4 + rem_1
-    resolver_eth_final = resolver_eth_4
+    s.add(escrow_eth_final == escrow_eth_4 - rem_1)
+    s.add(maker_eth_final == maker_eth_4 + rem_1)
+    s.add(resolver_eth_final == resolver_eth_4)
 
     # Violation: nested _cancel succeeds, OR resolver gets > rew_1, OR maker gets < rem_1,
     # OR total ETH conservation fails, OR escrow_eth goes negative
+    s.push()
     s.add(
         Or(
             nested_guard_passes,
@@ -395,23 +417,33 @@ def prove_s3_3_extruction_slice_bounds() -> ProofResult:
     s.add(ULE(orig_offset, mask128), ULE(orig_len, mask128))
     s.add(ULE(orig_offset + orig_len, mask128), ULE(orig_offset, orig_offset + orig_len))
 
-    # CalldataPtrLib.from & toBytes (CalldataPtr.sol:24-40)
-    ptr = (orig_offset << 128) | orig_len
-    unpacked_off = LShR(ptr, 128)
-    unpacked_len = ptr & mask128
+    # CalldataPtrLib.from & toBytes (CalldataPtr.sol:24-40) with explicit BitVec state bindings
+    ptr = BitVec("ptr", 256)
+    unpacked_off = BitVec("unpacked_off", 256)
+    unpacked_len = BitVec("unpacked_len", 256)
+    actual_chop = BitVec("actual_chop", 256)
+    next_off = BitVec("next_off", 256)
+    next_len = BitVec("next_len", 256)
+    next_ptr = BitVec("next_ptr", 256)
+    final_off = BitVec("final_off", 256)
+    final_len = BitVec("final_len", 256)
+
+    s.add(ptr == ((orig_offset << 128) | orig_len))
+    s.add(unpacked_off == LShR(ptr, 128))
+    s.add(unpacked_len == (ptr & mask128))
 
     # ContextLib.tryChopTakerArgs (VM.sol:115-120): length = Math.min(req_chop, data.length)
-    actual_chop = If(ULE(req_chop, unpacked_len), req_chop, unpacked_len)
+    s.add(actual_chop == If(ULE(req_chop, unpacked_len), req_chop, unpacked_len))
 
     # Extruction.sol:75 guard: require(chopped.length == choppedLength)
     s.add(actual_chop == req_chop)
 
     # CalldataCut.slice(actual_chop) -> CalldataPtrLib.from(remaining)
-    next_off = unpacked_off + actual_chop
-    next_len = unpacked_len - actual_chop
-    next_ptr = (next_off << 128) | next_len
-    final_off = LShR(next_ptr, 128)
-    final_len = next_ptr & mask128
+    s.add(next_off == unpacked_off + actual_chop)
+    s.add(next_len == unpacked_len - actual_chop)
+    s.add(next_ptr == ((next_off << 128) | next_len))
+    s.add(final_off == LShR(next_ptr, 128))
+    s.add(final_len == (next_ptr & mask128))
 
     # Violation: pack/unpack corruption, chop > orig_len, 128-bit overflow, or slice-end drift
     s.add(
@@ -472,19 +504,29 @@ def prove_s4_1_erc7201_storage_slots_distinct() -> ProofResult:
 
     # Step 2: Prove in Z3 BitVec(256) that all 8 derived slots are 0x00-aligned and pairwise disjoint
     # across the entire symbolic 256-slot ERC-7201 window (off_i, off_j in [0, 255]).
+    # Each slot is modeled symbolically via its pre-mask 256-bit Keccak-1 value `raw_dec_i`
+    # and the ERC-7201 byte-zeroing mask `slot_i == raw_dec_i & ~0xff`.
     s = _solver()
     off_i = BitVec("off_i", 256)
     off_j = BitVec("off_j", 256)
     s.add(ULE(off_i, BitVecVal(255, 256)), ULE(off_j, BitVecVal(255, 256)))
 
-    bad = []
+    mask_align = ~BitVecVal(0xFF, 256)
+    slots_sym: list[BitVec] = []
     for i, si in enumerate(derived_slots):
-        bv_i = BitVecVal(si, 256)
-        bad.append((bv_i & BitVecVal(0xFF, 256)) != BitVecVal(0, 256))
-        for j in range(i + 1, len(derived_slots)):
-            bv_j = BitVecVal(derived_slots[j], 256)
-            bad.append(bv_i + off_i == bv_j + off_j)
+        raw_dec_i = BitVec(f"raw_dec_{i}", 256)
+        slot_i = BitVec(f"slot_{i}", 256)
+        s.add(slot_i == (raw_dec_i & mask_align))
+        s.add(Extract(255, 8, raw_dec_i) == BitVecVal(si >> 8, 248))
+        slots_sym.append(slot_i)
 
+    bad = []
+    for i, slot_i in enumerate(slots_sym):
+        bad.append((slot_i & BitVecVal(0xFF, 256)) != BitVecVal(0, 256))
+        for j in range(i + 1, len(slots_sym)):
+            bad.append(slot_i + off_i == slots_sym[j] + off_j)
+
+    s.push()
     s.add(Or(*bad))
     res = s.check()
     return ProofResult(

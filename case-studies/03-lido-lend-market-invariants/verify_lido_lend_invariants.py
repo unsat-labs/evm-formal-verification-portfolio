@@ -84,13 +84,20 @@ def prove_v1a_fallback_exit_liquid_leg() -> ProofResult:
     for off_pow in (1, 10**12):
         s = _solver()
         tot_assets, tot_supply, shares, liq = z3.Ints("tot_assets tot_supply shares liq")
+        preview_redeem, rem_r = z3.Ints("preview_redeem rem_r")
+        preview_withdraw, rem_w = z3.Ints("preview_withdraw rem_w")
         s.add(tot_assets >= 0, tot_assets <= UINT128_MAX)
         s.add(tot_supply >= 1, tot_supply <= UINT128_MAX)
         s.add(shares >= 1, shares <= tot_supply)
         s.add(liq >= 1, liq <= UINT128_MAX)
-        preview_redeem = _div_down(shares * (tot_assets + 1), tot_supply + off_pow)
-        preview_withdraw = _div_up(liq * (tot_supply + off_pow), tot_assets + 1)
-        s.add(preview_redeem > liq, preview_withdraw > shares)
+        # Explicit Euclidean floor_div for previewRedeem and ceil_div for previewWithdraw
+        s.add(preview_redeem >= 0, rem_r >= 0, rem_r < tot_supply + off_pow)
+        s.add(shares * (tot_assets + 1) == preview_redeem * (tot_supply + off_pow) + rem_r)
+        s.add(preview_withdraw >= 0, rem_w >= 0, rem_w < tot_assets + 1)
+        s.add(liq * (tot_supply + off_pow) + tot_assets == preview_withdraw * (tot_assets + 1) + rem_w)
+        s.add(preview_redeem > liq)
+        s.push()
+        s.add(preview_withdraw > shares)
         res = s.check()
         if res != z3.unsat:
             return ProofResult("V1a", "LidoLendERC4626.sol", "fallbackExit liquid-leg safety", str(res).upper(), round((time.perf_counter() - t0) * 1000, 2))
@@ -108,12 +115,19 @@ def prove_v2a_last_withdrawer_safety() -> ProofResult:
     for off_pow in (1, 10**12):
         s = _solver()
         S, Ss, M, V = z3.Ints("S Ss M V")
+        tot_assets, r_ta = z3.Ints("tot_assets r_ta")
+        redeem_assets, r_ra = z3.Ints("redeem_assets r_ra")
+        withdrawn_shares, r_ws = z3.Ints("withdrawn_shares r_ws")
         s.add(S >= 1, S <= UINT128_MAX, Ss >= 1, Ss <= UINT128_MAX)
         s.add(M >= 1, M <= Ss, V >= 1, V <= UINT128_MAX)
-        tot_assets = _to_assets_down(M, S, Ss)
-        redeem_assets = _div_down(V * (tot_assets + 1), V + off_pow)
-        s.add(redeem_assets >= 1)
-        withdrawn_shares = _to_shares_up(redeem_assets, S, Ss)
+        # Explicit Euclidean floor_div for toAssetsDown & previewRedeem, ceil_div for toSharesUp
+        s.add(tot_assets >= 0, r_ta >= 0, r_ta < Ss + VIRTUAL_SHARES)
+        s.add(M * (S + VIRTUAL_ASSETS) == tot_assets * (Ss + VIRTUAL_SHARES) + r_ta)
+        s.add(redeem_assets >= 1, r_ra >= 0, r_ra < V + off_pow)
+        s.add(V * (tot_assets + 1) == redeem_assets * (V + off_pow) + r_ra)
+        s.add(withdrawn_shares >= 0, r_ws >= 0, r_ws < S + VIRTUAL_ASSETS)
+        s.add(redeem_assets * (Ss + VIRTUAL_SHARES) + S == withdrawn_shares * (S + VIRTUAL_ASSETS) + r_ws)
+        s.push()
         s.add(withdrawn_shares > M)
         res = s.check()
         if res != z3.unsat:
@@ -199,7 +213,10 @@ def prove_e1a_exit_book_fee_conservation() -> ProofResult:
     s.add(ramp_start >= 0, ramp_end >= ramp_start, ramp_end <= UINT40_MAX)
     s.add(elapsed >= 0, elapsed <= UINT40_MAX)
 
-    rate = z3.If(
+    rate, prio_fee, svc_cut, filler_rew, recv_assets = z3.Ints(
+        "rate prio_fee svc_cut filler_rew recv_assets"
+    )
+    s.add(rate == z3.If(
         elapsed < ramp_start,
         start_r,
         z3.If(
@@ -207,12 +224,13 @@ def prove_e1a_exit_book_fee_conservation() -> ProofResult:
             end_r,
             start_r + _div_down((end_r - start_r) * (elapsed - ramp_start), ramp_end - ramp_start),
         ),
-    )
-    prio_fee = _div_down(fill_assets * rate, WAD)
-    svc_cut = _div_down(prio_fee * svc_fee, WAD)
-    filler_rew = prio_fee - svc_cut
-    recv_assets = fill_assets - prio_fee
+    ))
+    s.add(prio_fee == _div_down(fill_assets * rate, WAD))
+    s.add(svc_cut == _div_down(prio_fee * svc_fee, WAD))
+    s.add(filler_rew == prio_fee - svc_cut)
+    s.add(recv_assets == fill_assets - prio_fee)
 
+    s.push()
     s.add(
         z3.Or(
             rate < start_r,
@@ -285,15 +303,16 @@ def prove_e2_exit_book_no_dust_lock() -> ProofResult:
     # First fill f1 is any valid strict partial fill of initial request A
     s.add(valid_fill(f1, A, min_fill), f1 < A)
 
-    # State transition in _book.recordFill(id, f1)
-    rem = A - f1
-
-    # Completing fill f2 = rem against updated assetsRemaining = rem
-    f2 = rem
-    max_shares_f2 = _div_up(M * f2, A)
+    # State transition in _book.recordFill(id, f1) & completing fill f2 = rem
+    rem, f2, max_shares_f2, r_ms = z3.Ints("rem f2 max_shares_f2 r_ms")
+    s.add(rem == A - f1)
+    s.add(f2 == rem)
+    s.add(max_shares_f2 >= 0, r_ms >= 0, r_ms < A)
+    s.add(M * f2 + A - 1 == max_shares_f2 * A + r_ms)
 
     # Violation: deadlocked remainder (rem <= 0, completing fill f2 rejected by ExitBookBase guards,
     # non-conserving sum f1 + f2 != A, or share-burn allowance collapsing to 0)
+    s.push()
     s.add(
         z3.Or(
             rem <= 0,
